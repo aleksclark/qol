@@ -89,6 +89,7 @@ func (s *ProsodyStage) Run(ctx context.Context, bus qol.Bus) error {
 	s.processContext, s.publisher = ctx, bus
 	if s.emotion != nil {
 		defer s.emotion.Close()
+		s.emotion.Warm(ctx)
 	}
 	text, err := bus.Subscribe(ctx, s.spec.Inputs[0].Channel, qol.SubscribeOptions{Group: "qol-prosody"}, func(eventContext context.Context, event qol.Event) error {
 		return s.handleText(eventContext, bus, event)

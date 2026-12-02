@@ -25,6 +25,10 @@ const (
 	DefaultSentenceGap        = 350 * time.Millisecond
 	DefaultClauseGap          = 180 * time.Millisecond
 	DefaultContinuationGap    = 60 * time.Millisecond
+	DefaultStreamFlush        = 1200 * time.Millisecond
+	maxOpenStream             = 20 * time.Second
+	initialFirstAudio         = 700 * time.Millisecond
+	holdBytes                 = 2 * SynthesisSampleRate / 10
 	spanishSyllablesPerSecond = 6.5
 	maxUnitItems              = 3
 	maxUnitRunes              = 280
@@ -49,6 +53,9 @@ type SpeechOptions struct {
 	ClauseHold  time.Duration
 	Gaps        PhraseGaps
 	TrimSilence bool
+	StreamText  bool
+	StreamFlush time.Duration
+	FollowClock bool
 }
 
 func DefaultSpeechOptions() SpeechOptions {
@@ -63,10 +70,13 @@ func DefaultSpeechOptions() SpeechOptions {
 		ClauseHold:  DefaultClauseHold,
 		Gaps:        PhraseGaps{Sentence: DefaultSentenceGap, Clause: DefaultClauseGap, Continuation: DefaultContinuationGap},
 		TrimSilence: true,
+		StreamFlush: DefaultStreamFlush,
+		FollowClock: true,
 	}
 }
 
 type speechUnit struct {
+	flush   bool
 	items   []*speechItem
 	event   qol.Event
 	text    string
@@ -95,6 +105,12 @@ type speechSession struct {
 	gap          time.Duration
 	holding      bool
 	holdStart    qol.MediaTime
+	streamOpen   bool
+	streamEvent  qol.Event
+	streamText   string
+	streamAudio  time.Duration
+	streamQuiet  bool
+	firstAudio   time.Duration
 }
 
 type SpeechStage struct {
@@ -140,6 +156,7 @@ func (s *SpeechStage) Spec() qol.StageSpec {
 func (s *SpeechStage) Run(ctx context.Context, bus qol.Bus) error {
 	s.processContext, s.publisher = ctx, bus
 	defer s.process.Close()
+	s.process.Warm(ctx)
 	defer s.workers.Wait()
 	input, err := bus.Subscribe(ctx, s.spec.Inputs[0].Channel, qol.SubscribeOptions{Group: "qol-tts"}, s.handleTranslation)
 	if err != nil {
@@ -313,7 +330,7 @@ func (s *SpeechStage) speak(session *speechSession) {
 			}
 		}
 		if err := s.synthesize(session, item); err != nil {
-			slog.Error("tts synthesis failed", "session", session.id, "sequence", item.items[0].sequence, "error", err)
+			slog.Error("tts synthesis failed", "session", session.id, "sequence", item.sequence(), "error", err)
 		}
 		s.publishTelemetry(session)
 	}
@@ -323,14 +340,17 @@ func (s *SpeechStage) nextDue(session *speechSession) (*speechUnit, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if len(session.queue) == 0 {
+		if session.streamOpen && (session.final != nil || s.flushDueLocked(session)) {
+			return &speechUnit{flush: true, event: session.streamEvent}, false
+		}
 		return nil, session.final != nil
 	}
 	head := session.queue[0]
 	timeline := s.timelineLocked(session)
 	waiting := s.options.JustInTime && session.final == nil
-	if waiting {
-		slot := timeline.plan(session.cursor, head.event.Span)
-		if !session.clockKnown || time.Duration(slot.start-session.clock) > s.options.Lookahead {
+	if waiting && !session.streamOpen {
+		start := timeline.plan(session.cursor, head.event.Span).start
+		if !session.clockKnown || time.Duration(start-session.clock) > s.options.Lookahead {
 			return nil, false
 		}
 	}
@@ -345,7 +365,7 @@ func (s *SpeechStage) nextDue(session *speechSession) (*speechUnit, bool) {
 			count++
 		}
 		open := !endsClause(session.queue[count-1].text) && count == len(session.queue) && count < maxUnitItems
-		if open && waiting && s.options.ClauseHold > 0 {
+		if open && waiting && s.options.ClauseHold > 0 && !s.options.StreamText {
 			if !session.holding {
 				session.holding, session.holdStart = true, session.clock
 			}
@@ -394,6 +414,25 @@ func (s *SpeechStage) gapAfter(text string) time.Duration {
 	}
 }
 
+func (s *SpeechStage) flushDueLocked(session *speechSession) bool {
+	if !s.options.JustInTime {
+		return true
+	}
+	return session.clockKnown && time.Duration(session.cursor-session.clock) <= s.options.StreamFlush
+}
+
+func (u *speechUnit) sequence() int64 {
+	if len(u.items) == 0 {
+		return -1
+	}
+	return int64(u.items[0].sequence)
+}
+
+func endsSentence(text string) bool {
+	trimmed := strings.TrimRight(strings.TrimSpace(text), "\"'»”)]")
+	return trimmed != "" && strings.ContainsRune(".?!…", lastRune(trimmed))
+}
+
 func endsClause(text string) bool {
 	trimmed := strings.TrimRight(strings.TrimSpace(text), "\"'»”)]")
 	return trimmed != "" && strings.ContainsRune(".?!…,;:", lastRune(trimmed))
@@ -406,8 +445,25 @@ func lastRune(text string) rune {
 
 func (s *SpeechStage) synthesize(session *speechSession, item *speechUnit) error {
 	s.mu.Lock()
-	slot := s.timelineLocked(session).plan(session.cursor, item.event.Span)
+	continuation := session.streamOpen
+	leading := !continuation || session.streamQuiet
+	base := session.cursor
+	if s.options.FollowClock && s.options.JustInTime && session.clockKnown && !continuation {
+		if session.firstAudio == 0 {
+			session.firstAudio = initialFirstAudio
+		}
+		base = max(base, session.clock+qol.MediaTime(session.firstAudio))
+	}
+	slot := s.timelineLocked(session).plan(base, item.event.Span)
+	slot.silence = time.Duration(slot.start - session.cursor)
+	if continuation {
+		slot.start, slot.silence = session.cursor, 0
+	}
 	prosody := s.smoothLocked(session, item.prosody)
+	open := s.options.StreamText && !item.flush && !endsSentence(item.text)
+	if open && session.streamAudio >= maxOpenStream && endsClause(item.text) {
+		open = false
+	}
 	s.mu.Unlock()
 	for _, silence := range silencePCM(slot.silence, SynthesisSampleRate) {
 		if err := s.emit(session, item.event, qol.TypeAudioPCM, silence); err != nil {
@@ -415,20 +471,25 @@ func (s *SpeechStage) synthesize(session *speechSession, item *speechUnit) error
 		}
 	}
 	started := time.Now()
+	var firstAudio time.Duration
 	produced := 0
 	var held []byte
-	first := true
 	fadeSamples := int(int64(s.options.Fade) * SynthesisSampleRate / int64(time.Second))
 	margin := int(int64(trimMargin) * SynthesisSampleRate / int64(time.Second))
 	flush := func(data []byte, last bool) error {
-		if first {
-			if s.options.TrimSilence {
-				data = trimLeading(data, margin)
+		if leading {
+			switch {
+			case audible(data):
+				if s.options.TrimSilence {
+					data = trimLeading(data, margin)
+				}
+				fadeIn(data, fadeSamples)
+				leading = false
+			case s.options.TrimSilence:
+				return nil
 			}
-			fadeIn(data, fadeSamples)
-			first = false
 		}
-		if last {
+		if last && !open {
 			if s.options.TrimSilence {
 				data = trimTrailing(data, margin)
 			}
@@ -437,15 +498,18 @@ func (s *SpeechStage) synthesize(session *speechSession, item *speechUnit) error
 		if len(data) == 0 {
 			return nil
 		}
+		if firstAudio == 0 {
+			firstAudio = time.Since(started)
+		}
 		produced += len(data)
 		return s.emit(session, item.event, qol.TypeAudioPCM, data)
 	}
 	err := s.process.exchange(s.processContext, func(writer io.Writer) error {
 		text := singleLine(item.text)
-		if s.options.Coalesce && !endsClause(text) {
+		if s.options.Coalesce && !s.options.StreamText && !endsClause(text) {
 			text += ","
 		}
-		return wire.WriteSynthesisRequest(writer, qol.SynthesisRequest{Text: text, Language: "es", Prosody: prosody, Pace: float32(slot.pace)})
+		return wire.WriteSynthesisRequest(writer, qol.SynthesisRequest{Text: text, Language: "es", Prosody: prosody, Pace: float32(slot.pace), Open: open})
 	}, func(reader *bufio.Reader) error {
 		for {
 			chunk, err := wire.ReadSynthesisChunk(reader)
@@ -456,12 +520,13 @@ func (s *SpeechStage) synthesize(session *speechSession, item *speechUnit) error
 				return fmt.Errorf("synthesizer must emit %d Hz mono S16LE, got %+v", SynthesisSampleRate, chunk.Audio.Format)
 			}
 			if len(chunk.Audio.Data) > 0 {
-				if held != nil {
-					if err := flush(held, false); err != nil {
+				held = append(held, chunk.Audio.Data...)
+				if ready := len(held) - holdBytes; !chunk.EndOfUtterance && audible(chunk.Audio.Data) && ready > 0 {
+					if err := flush(append([]byte(nil), held[:ready]...), false); err != nil {
 						return err
 					}
+					held = append([]byte(nil), held[ready:]...)
 				}
-				held = append([]byte(nil), chunk.Audio.Data...)
 			}
 			if chunk.EndOfUtterance {
 				if held != nil {
@@ -476,9 +541,25 @@ func (s *SpeechStage) synthesize(session *speechSession, item *speechUnit) error
 	}
 	s.mu.Lock()
 	session.cursor = slot.start + qol.MediaTime(pcmDuration(produced, SynthesisSampleRate))
-	session.gap = s.gapAfter(item.text)
+	if firstAudio > 0 && !continuation {
+		session.firstAudio = (3*session.firstAudio + firstAudio) / 4
+	}
+	if !item.flush {
+		session.streamText = item.text
+	}
+	if continuation {
+		session.streamAudio += pcmDuration(produced, SynthesisSampleRate)
+	} else {
+		session.streamAudio = pcmDuration(produced, SynthesisSampleRate)
+	}
+	session.streamOpen, session.streamQuiet = open, leading
+	if open {
+		session.streamEvent, session.gap = item.event, 0
+	} else {
+		session.gap = s.gapAfter(session.streamText)
+	}
 	s.mu.Unlock()
-	slog.Info("tts scheduled utterance", "session", session.id, "sequence", item.items[0].sequence, "fragments", len(item.items), "lag", time.Duration(slot.start-item.event.Span.Start).Round(time.Millisecond), "silence", slot.silence.Round(time.Millisecond), "pace", slot.pace, "synthesis", time.Since(started).Round(time.Millisecond))
+	slog.Info("tts scheduled utterance", "session", session.id, "sequence", item.sequence(), "fragments", len(item.items), "open", open, "continuation", continuation, "lag", time.Duration(slot.start-item.event.Span.Start).Round(time.Millisecond), "silence", slot.silence.Round(time.Millisecond), "pace", slot.pace, "synthesis", time.Since(started).Round(time.Millisecond))
 	return nil
 }
 
@@ -577,6 +658,15 @@ func (s *SpeechStage) publishTelemetry(session *speechSession) {
 		Encoding:   qol.EncodingProtobuf,
 		Payload:    payload,
 	})
+}
+
+func audible(data []byte) bool {
+	for index := range len(data) / 2 {
+		if abs16(data, index) >= silenceThreshold {
+			return true
+		}
+	}
+	return false
 }
 
 func trimLeading(data []byte, margin int) []byte {

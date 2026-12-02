@@ -30,6 +30,7 @@ func newCommand() *cobra.Command {
 	command.PersistentFlags().String("nats-url", nats.DefaultURL, "Comma-separated NATS server URLs")
 	command.PersistentFlags().String("nats-user", "", "NATS user")
 	command.PersistentFlags().String("nats-password", "", "NATS password; prefer QOL_NATS_PASSWORD")
+	command.PersistentFlags().String("nats-prefix", eventbus.DefaultPrefix, "NATS subject namespace, so a test graph can share servers with a running one")
 	runCommand := &cobra.Command{Use: "run", Short: "Run one streaming graph stage", RunE: run}
 	runCommand.Flags().String("type", "", "Stage type: capture, stt-whisper, prosody, translate, tts, conductor, or record")
 	runCommand.Flags().String("stage", "", "Deprecated alias for --type")
@@ -38,6 +39,7 @@ func newCommand() *cobra.Command {
 	runCommand.Flags().String("output", "", "Output channel override")
 	runCommand.Flags().String("processor", "", "Streaming processor executable")
 	runCommand.Flags().StringSlice("processor-arg", nil, "Streaming processor argument")
+	runCommand.Flags().Bool("spare-processor", false, "STT: keep one processor started and loaded so a new stream does not wait for model load")
 	runCommand.Flags().Float64("reference-rate", prosody.DefaultReferenceRate, "Source-language reference speaking rate in syllables per second")
 	runCommand.Flags().Duration("prosody-timeout", worker.DefaultProsodyTimeout, "Maximum wait for source audio covering an utterance")
 	runCommand.Flags().Bool("attach-reference-audio", false, "Prosody: attach each utterance's source audio for synthesizers that condition on a reference")
@@ -55,10 +57,17 @@ func newCommand() *cobra.Command {
 	runCommand.Flags().Duration("clause-gap", worker.DefaultClauseGap, "TTS: pause after a comma, colon, or semicolon")
 	runCommand.Flags().Duration("continuation-gap", worker.DefaultContinuationGap, "TTS: pause between pieces of an unfinished clause")
 	runCommand.Flags().Bool("trim-silence", true, "TTS: trim the synthesizer's own leading and trailing silence")
+	runCommand.Flags().Bool("stream-text", false, "TTS: keep a sentence open in a text-streaming synthesizer and feed it fragments as they arrive")
+	runCommand.Flags().Duration("stream-flush", worker.DefaultStreamFlush, "TTS: close an open sentence when this little buffered speech remains ahead of the source clock")
 	runCommand.Flags().String("translator", "line", "Translate: line (one sentence per line) or llm (streaming context-aware translator)")
 	runCommand.Flags().Duration("condense-lag", worker.DefaultCondenseLag, "Conductor: projected lag that triggers condensing the unspoken backlog")
 	runCommand.Flags().Float64("condense-ratio", worker.DefaultCondenseRatio, "Conductor: target length of condensed speech relative to a full rendering")
 	runCommand.Flags().Uint32("summarize-turns", worker.DefaultSummarizeTurns, "Conductor: translator context turns that trigger summarizing")
+	runCommand.Flags().Duration("brevity-lag", worker.DefaultBrevityLag, "Conductor: projected lag at which new phrases start being summarized")
+	runCommand.Flags().Duration("brevity-full-lag", worker.DefaultBrevityFullLag, "Conductor: projected lag at which new phrases are summarized hardest")
+	runCommand.Flags().Float64("min-brevity", worker.DefaultMinBrevity, "Conductor: shortest summary of a new phrase relative to its full rendering (1 disables)")
+	runCommand.Flags().Bool("complete-phrases", false, "Translate (llm): publish Spanish only when a phrase is complete, summarizing it when the conductor asks for brevity")
+	runCommand.Flags().Duration("phrase-wait", worker.DefaultPhraseWait, "Translate (llm): source time to wait for a phrase to complete before releasing its finished part")
 	runCommand.Flags().String("output-dir", "/output", "Ogg/Opus output directory")
 	runCommand.Flags().String("ffmpeg", "ffmpeg", "ffmpeg executable")
 	command.AddCommand(runCommand)
@@ -75,7 +84,7 @@ func run(command *cobra.Command, _ []string) error {
 		return err
 	}
 	defer connection.Close()
-	bus, err := eventbus.New(connection)
+	bus, err := eventbus.NewWithPrefix(connection, settings.GetString("nats-prefix"))
 	if err != nil {
 		return err
 	}
@@ -90,6 +99,7 @@ func run(command *cobra.Command, _ []string) error {
 		output:         settings.GetString("output"),
 		processor:      settings.GetString("processor"),
 		args:           settings.GetStringSlice("processor-arg"),
+		spareProcessor: settings.GetBool("spare-processor"),
 		outputDir:      settings.GetString("output-dir"),
 		ffmpeg:         settings.GetString("ffmpeg"),
 		referenceRate:  settings.GetFloat64("reference-rate"),
@@ -110,6 +120,8 @@ func run(command *cobra.Command, _ []string) error {
 			Coalesce:    settings.GetBool("coalesce"),
 			ClauseHold:  settings.GetDuration("clause-hold"),
 			TrimSilence: settings.GetBool("trim-silence"),
+			StreamText:  settings.GetBool("stream-text"),
+			StreamFlush: settings.GetDuration("stream-flush"),
 			Gaps: worker.PhraseGaps{
 				Sentence:     settings.GetDuration("sentence-gap"),
 				Clause:       settings.GetDuration("clause-gap"),
@@ -121,7 +133,12 @@ func run(command *cobra.Command, _ []string) error {
 			CondenseLag:    settings.GetDuration("condense-lag"),
 			CondenseRatio:  float32(settings.GetFloat64("condense-ratio")),
 			SummarizeTurns: settings.GetUint32("summarize-turns"),
+			BrevityLag:     settings.GetDuration("brevity-lag"),
+			BrevityFullLag: settings.GetDuration("brevity-full-lag"),
+			MinBrevity:     float32(settings.GetFloat64("min-brevity")),
 		},
+		completePhrases: settings.GetBool("complete-phrases"),
+		phraseWait:      settings.GetDuration("phrase-wait"),
 	})
 	if err != nil {
 		return err
@@ -133,20 +150,23 @@ func run(command *cobra.Command, _ []string) error {
 }
 
 type stageOptions struct {
-	stageType      string
-	name           string
-	input          string
-	output         string
-	processor      string
-	args           []string
-	outputDir      string
-	ffmpeg         string
-	referenceRate  float64
-	prosodyTimeout time.Duration
-	attachAudio    bool
-	speech         worker.SpeechOptions
-	translator     string
-	conductor      worker.ConductorOptions
+	stageType       string
+	name            string
+	input           string
+	output          string
+	processor       string
+	args            []string
+	spareProcessor  bool
+	outputDir       string
+	ffmpeg          string
+	referenceRate   float64
+	prosodyTimeout  time.Duration
+	attachAudio     bool
+	speech          worker.SpeechOptions
+	translator      string
+	conductor       worker.ConductorOptions
+	completePhrases bool
+	phraseWait      time.Duration
 }
 
 func buildStage(options stageOptions) (qol.Stage, error) {
@@ -172,13 +192,20 @@ func buildStage(options stageOptions) (qol.Stage, error) {
 		processor := worker.NewCommandProcessor(options.processor, options.args...)
 		switch options.stageType {
 		case "stt-whisper":
+			if options.spareProcessor {
+				return worker.NewSTT(worker.NewSpareProcessor(processor)), nil
+			}
 			return worker.NewSTT(processor), nil
 		case "translate":
 			switch options.translator {
 			case "", "line":
 				return worker.NewTranslate(processor), nil
 			case "llm":
-				return worker.NewStreamingTranslate(processor), nil
+				translator := worker.NewStreamingTranslate(processor)
+				if options.completePhrases {
+					translator.CompletePhrases(options.phraseWait)
+				}
+				return translator, nil
 			default:
 				return nil, fmt.Errorf("translator must be line or llm, got %q", options.translator)
 			}

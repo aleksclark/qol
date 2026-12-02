@@ -354,6 +354,8 @@ func TestStagesCarryProsodyThroughTheGraph(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	bus.waitFor(t, qol.ChannelRecordENCompleted, 1)
+	bus.waitFor(t, qol.ChannelRecordESCompleted, 1)
 	utterances := bus.channel(qol.ChannelUtterances)
 	if len(utterances) != 2 || utterances[0].Span != utteranceSpan {
 		t.Fatalf("unexpected STT utterances: %#v", utterances)
@@ -525,7 +527,7 @@ func TestTTSUsesOneProcessAndSkipsWrongFormats(t *testing.T) {
 	runStages(t, bus, worker.NewTTS(synth, worker.SpeechOptions{}))
 	publishTranslation(t, bus, 0, qol.Span{}, qol.Translation{Text: "uno"})
 	publishTranslation(t, bus, 1, qol.Span{}, qol.Translation{Text: "dos"})
-	bus.waitFor(t, qol.ChannelTTSAudio, 4)
+	bus.waitFor(t, qol.ChannelTTSAudio, 2)
 	starts, requests := synth.snapshot()
 	if starts != 1 || len(requests) != 2 || requests[0].Pace != 1 || requests[1].Pace != 1 {
 		t.Fatalf("TTS must reuse one processor: starts=%d requests=%d", starts, len(requests))
@@ -814,5 +816,23 @@ func TestProsodyForwardsWhenTheClassifierFails(t *testing.T) {
 	text, err := wire.UnmarshalText(bus.waitFor(t, qol.ChannelASRText, 1)[0].Payload)
 	if err != nil || text.Prosody == nil || text.Prosody.Emotion != "" || text.Prosody.PitchHz == 0 {
 		t.Fatalf("prosody must survive a classifier failure without inventing emotion: %#v %v", text.Prosody, err)
+	}
+}
+
+func TestTTSStartsSynthesizerBeforeFirstRequest(t *testing.T) {
+	synth := &synthesizer{}
+	runStages(t, newMemoryBus(), worker.NewTTS(synth, worker.DefaultSpeechOptions()))
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		synth.mu.Lock()
+		starts, requests := synth.starts, len(synth.requests)
+		synth.mu.Unlock()
+		if starts == 1 && requests == 0 {
+			return
+		}
+		if starts > 1 || time.Now().After(deadline) {
+			t.Fatalf("synthesizer must load once when the stage starts: starts=%d requests=%d", starts, requests)
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 }

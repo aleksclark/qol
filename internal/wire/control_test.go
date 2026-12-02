@@ -18,6 +18,8 @@ func TestControlRoundTripsAndValidation(t *testing.T) {
 		{Kind: qol.ControlCondense, TargetSequences: []uint64{3, 4}, TargetRatio: 0.7},
 		{Kind: qol.ControlSummarize},
 		{Kind: qol.ControlGlossary, Glossary: []qol.GlossaryEntry{{Source: "Acts", Target: "Hechos"}}},
+		{Kind: qol.ControlBrevity, TargetRatio: 0.6},
+		{Kind: qol.ControlBrevity, TargetRatio: 1},
 	} {
 		payload, err := wire.MarshalControl(control)
 		if err != nil {
@@ -35,6 +37,8 @@ func TestControlRoundTripsAndValidation(t *testing.T) {
 		"nan ratio":      {Kind: qol.ControlCondense, TargetSequences: []uint64{1}, TargetRatio: float32(math.NaN())},
 		"empty glossary": {Kind: qol.ControlGlossary},
 		"blank entry":    {Kind: qol.ControlGlossary, Glossary: []qol.GlossaryEntry{{Source: "x"}}},
+		"zero brevity":   {Kind: qol.ControlBrevity},
+		"long brevity":   {Kind: qol.ControlBrevity, TargetRatio: 1.2},
 	} {
 		if _, err := wire.MarshalControl(control); err == nil {
 			t.Fatalf("%s: expected rejection", name)
@@ -73,6 +77,7 @@ func TestTranslatorFramesRoundTrip(t *testing.T) {
 	requests := []qol.TranslatorRequest{
 		{SessionID: "s", Kind: qol.TranslatorTurn, TurnID: 2, Text: "so here is the"},
 		{SessionID: "s", Kind: qol.TranslatorTurn, TurnID: 3, Final: true},
+		{SessionID: "s", Kind: qol.TranslatorTurn, TurnID: 4, Text: "and so on.", TargetRatio: 0.6},
 		{SessionID: "s", Kind: qol.TranslatorCondense, TurnIDs: []uint64{2, 3}, TargetRatio: 0.6},
 		{SessionID: "s", Kind: qol.TranslatorSummarize},
 		{SessionID: "s", Kind: qol.TranslatorGlossary, Glossary: []qol.GlossaryEntry{{Source: "Peter", Target: "Pedro"}}},

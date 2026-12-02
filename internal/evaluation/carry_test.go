@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"math"
+	"slices"
 	"testing"
 	"time"
 
@@ -172,5 +173,43 @@ func TestFromGraphEventsMergesCoalescedFragments(t *testing.T) {
 	}
 	if open := evaluation.OpenEndings(utterances); open != 0 {
 		t.Fatalf("the phrase ends a sentence, so nothing was left open: %d", open)
+	}
+}
+
+func TestFromGraphEventsIgnoresSupersededSpeech(t *testing.T) {
+	marshal := func(translation qol.Translation) []byte {
+		translation.SourceLanguage, translation.TargetLanguage = "en", "es"
+		payload, err := wire.MarshalTranslation(translation)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return payload
+	}
+	pcm, err := wire.MarshalAudio(qol.Audio{Format: qol.PCMFormat{SampleRate: 1000, Channels: 1, Format: qol.SampleS16LE}, Data: []byte{0, 1, 0, 1}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	whole := qol.Span{Start: 0, End: qol.MediaTime(3 * time.Second)}
+	inner := qol.Span{Start: qol.MediaTime(time.Second), End: qol.MediaTime(2 * time.Second)}
+	translations := []qol.Event{
+		{ID: "es-0", Seq: 0, Span: whole, Payload: marshal(qol.Translation{Text: "uno"})},
+		{ID: "es-1", Seq: 1, Span: inner, Payload: marshal(qol.Translation{Text: "dos"})},
+		{ID: "es-2", Seq: 2, Span: inner, Payload: marshal(qol.Translation{Text: "dos breve", Replaces: []uint64{1}})},
+		{ID: "es-3", Seq: 3, Span: inner, Payload: marshal(qol.Translation{Text: "tarde", Replaces: []uint64{0}})},
+	}
+	audio := []qol.Event{
+		{Seq: 0, Type: qol.TypeAudioPCM, Span: whole, Parents: []string{"es-0"}, Payload: pcm},
+		{Seq: 1, Type: qol.TypeAudioPCM, Span: inner, Parents: []string{"es-2"}, Payload: pcm},
+	}
+	utterances, err := evaluation.FromGraphEvents(translations, audio)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var texts []string
+	for _, utterance := range utterances {
+		texts = append(texts, utterance.Text)
+	}
+	if !slices.Equal(texts, []string{"uno", "dos breve"}) {
+		t.Fatalf("replaced and dropped renderings must not count as speech: %q", texts)
 	}
 }

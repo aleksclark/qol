@@ -159,8 +159,8 @@ func ReadUtterance(reader *bufio.Reader) (qol.Utterance, error) {
 }
 
 func WriteSynthesisRequest(writer io.Writer, value qol.SynthesisRequest) error {
-	if value.Text == "" || value.Language == "" {
-		return errors.New("synthesis text and language are required")
+	if value.Language == "" || value.Text == "" && value.Open {
+		return errors.New("synthesis language is required, and open requests need text")
 	}
 	if err := ValidateProsody(value.Prosody); err != nil {
 		return err
@@ -168,7 +168,7 @@ func WriteSynthesisRequest(writer io.Writer, value qol.SynthesisRequest) error {
 	if math.IsNaN(float64(value.Pace)) || value.Pace < 0 {
 		return errors.New("synthesis pace must be a non-negative number")
 	}
-	return WriteFrame(writer, &qolv1.SynthesisRequest{Text: value.Text, Language: value.Language, Prosody: ProsodyToProto(value.Prosody), Pace: value.Pace})
+	return WriteFrame(writer, &qolv1.SynthesisRequest{Text: value.Text, Language: value.Language, Prosody: ProsodyToProto(value.Prosody), Pace: value.Pace, Open: value.Open})
 }
 
 func ReadSynthesisRequest(reader *bufio.Reader) (qol.SynthesisRequest, error) {
@@ -176,9 +176,9 @@ func ReadSynthesisRequest(reader *bufio.Reader) (qol.SynthesisRequest, error) {
 	if err := ReadFrame(reader, message); err != nil {
 		return qol.SynthesisRequest{}, err
 	}
-	value := qol.SynthesisRequest{Text: message.Text, Language: message.Language, Prosody: ProsodyFromProto(message.Prosody), Pace: message.Pace}
-	if value.Text == "" || value.Language == "" {
-		return qol.SynthesisRequest{}, errors.New("synthesis text and language are required")
+	value := qol.SynthesisRequest{Text: message.Text, Language: message.Language, Prosody: ProsodyFromProto(message.Prosody), Pace: message.Pace, Open: message.Open}
+	if value.Language == "" || value.Text == "" && value.Open {
+		return qol.SynthesisRequest{}, errors.New("synthesis language is required, and open requests need text")
 	}
 	return value, ValidateProsody(value.Prosody)
 }

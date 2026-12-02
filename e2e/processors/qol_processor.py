@@ -11,6 +11,7 @@ from qol.v1 import processor_pb2, qol_pb2
 MAX_FRAME_SIZE = 4 << 20
 OUTPUT_SAMPLE_RATE = 22050
 CHUNK_BYTES = 64 * 1024
+MAX_SPEED = float(os.environ.get("QOL_TTS_MAX_SPEED", "1.3"))
 
 
 def claim_stdout() -> BinaryIO:
@@ -109,11 +110,24 @@ def write_pcm(stream: BinaryIO, pcm: bytes, end: bool = True, sample_rate: int =
     stream.flush()
 
 
+def to_pcm16(audio) -> bytes:
+    import numpy as np
+
+    audio = np.asarray(audio, dtype=np.float32)
+    knee = 0.8
+    magnitude = np.abs(audio)
+    over = magnitude > knee
+    if over.any():
+        audio = audio.copy()
+        audio[over] = np.sign(audio[over]) * (knee + (1.0 - knee) * np.tanh((magnitude[over] - knee) / (1.0 - knee)))
+    return (np.clip(audio, -1.0, 1.0) * 32767.0).round().astype("<i2").tobytes()
+
+
 def clamp(value: float, low: float, high: float) -> float:
     return max(low, min(high, value))
 
 
-def speaking_speed(prosody, low: float = 0.7, high: float = 1.6) -> float:
+def speaking_speed(prosody, low: float = 0.7, high: float = MAX_SPEED) -> float:
     if prosody is None or prosody.relative_rate <= 0:
         return 1.0
     return clamp(prosody.relative_rate, low, high)

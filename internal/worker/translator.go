@@ -15,21 +15,31 @@ import (
 	"github.com/aleksclark/qol/internal/wire"
 )
 
+const (
+	DefaultPhraseWait = 4 * time.Second
+	minBriefWords     = 10
+)
+
 type translatorItem struct {
 	turns   []uint64
 	span    qol.Span
 	prosody *qol.Prosody
 	parents []string
+	brief   bool
 }
 
 func (i *translatorItem) absorb(turn uint64, event qol.Event, prosody *qol.Prosody) {
-	if len(i.turns) == 0 {
+	i.absorbEvent(event, prosody)
+	i.turns = append(i.turns, turn)
+}
+
+func (i *translatorItem) absorbEvent(event qol.Event, prosody *qol.Prosody) {
+	if len(i.parents) == 0 {
 		i.span = event.Span
 	} else {
 		i.span.Start = min(i.span.Start, event.Span.Start)
 		i.span.End = max(i.span.End, event.Span.End)
 	}
-	i.turns = append(i.turns, turn)
 	i.parents = append(i.parents, event.ID)
 	if prosody != nil {
 		i.prosody = prosody
@@ -44,16 +54,22 @@ type translatorSession struct {
 	pending      *translatorItem
 	items        map[uint64]*translatorItem
 	condensed    map[uint64]bool
+	brevity      float32
+	source       string
+	lastSource   string
+	sourceStart  qol.MediaTime
 }
 
 type TranslatorStage struct {
-	spec      qol.StageSpec
-	process   *persistentProcess
-	now       func() time.Time
-	publisher qol.Publisher
-	ctx       context.Context
-	mu        sync.Mutex
-	sessions  map[string]*translatorSession
+	spec       qol.StageSpec
+	process    *persistentProcess
+	phrases    bool
+	phraseWait time.Duration
+	now        func() time.Time
+	publisher  qol.Publisher
+	ctx        context.Context
+	mu         sync.Mutex
+	sessions   map[string]*translatorSession
 }
 
 func NewStreamingTranslate(processor LiveProcessor) *TranslatorStage {
@@ -73,6 +89,14 @@ func NewStreamingTranslate(processor LiveProcessor) *TranslatorStage {
 	}
 }
 
+func (s *TranslatorStage) CompletePhrases(wait time.Duration) *TranslatorStage {
+	if wait <= 0 {
+		wait = DefaultPhraseWait
+	}
+	s.phrases, s.phraseWait = true, wait
+	return s
+}
+
 func (s *TranslatorStage) Spec() qol.StageSpec {
 	return s.spec
 }
@@ -80,6 +104,7 @@ func (s *TranslatorStage) Spec() qol.StageSpec {
 func (s *TranslatorStage) Run(ctx context.Context, bus qol.Bus) error {
 	s.ctx, s.publisher = ctx, bus
 	defer s.process.Close()
+	s.process.Warm(ctx)
 	text, err := bus.Subscribe(ctx, qol.ChannelASRText, qol.SubscribeOptions{Group: "qol-translate"}, s.handleText)
 	if err != nil {
 		return err
@@ -126,7 +151,11 @@ func (s *TranslatorStage) handleText(_ context.Context, event qol.Event) error {
 	}
 	session.next++
 	text := singleLine(input.text)
-	if text != "" || (input.final && session.pending != nil) {
+	if s.phrases {
+		if err := s.translatePhrase(event, session, text, input.final, input.prosody); err != nil {
+			return err
+		}
+	} else if text != "" || (input.final && session.pending != nil) {
 		if session.pending == nil {
 			session.pending = &translatorItem{}
 		}
@@ -155,6 +184,71 @@ func (s *TranslatorStage) handleText(_ context.Context, event qol.Event) error {
 	return s.publish(event.SessionID, session, &translatorItem{span: qol.Span{Start: event.Span.End, End: event.Span.End}, parents: []string{event.ID}}, qol.Translation{Text: " ", Final: true})
 }
 
+func (s *TranslatorStage) translatePhrase(event qol.Event, session *translatorSession, text string, final bool, prosody *qol.Prosody) error {
+	if text != "" {
+		if session.pending == nil {
+			session.pending = &translatorItem{}
+		}
+		if session.source == "" {
+			session.sourceStart = event.Span.Start
+		}
+		session.pending.absorbEvent(event, prosody)
+		session.source = strings.TrimSpace(session.source + " " + text)
+	}
+	if session.source == "" {
+		if !final || session.pending == nil {
+			return nil
+		}
+		item := session.pending
+		response, err := s.request(event.SessionID, session, qol.TranslatorRequest{SessionID: event.SessionID, Kind: qol.TranslatorTurn, TurnID: event.Seq, Final: true})
+		if err != nil {
+			return err
+		}
+		session.pending = nil
+		if spanish := strings.TrimSpace(response.Text); spanish != "" {
+			return s.publish(event.SessionID, session, item, qol.Translation{Text: spanish, Prosody: item.prosody})
+		}
+		return nil
+	}
+	waited := time.Duration(event.Span.End - session.sourceStart)
+	if !final && !endsClause(session.source) && waited < s.phraseWait {
+		return nil
+	}
+	var ratio float32
+	if brevity := session.brevity; brevity > 0 && brevity < 1 && len(strings.Fields(session.source)) >= minBriefWords {
+		ratio = brevity
+	}
+	item := session.pending
+	item.turns = append(item.turns, event.Seq)
+	response, err := s.request(event.SessionID, session, qol.TranslatorRequest{SessionID: event.SessionID, Kind: qol.TranslatorTurn, TurnID: event.Seq, Text: session.source, TargetRatio: ratio})
+	if err != nil {
+		return err
+	}
+	session.lastSource, session.source = session.source, ""
+	spanish := strings.TrimSpace(response.Text)
+	if spanish == "" {
+		return nil
+	}
+	session.pending = nil
+	spanish = keepPhraseEnding(session.lastSource, spanish)
+	if ratio > 0 {
+		item.brief = true
+		slog.Info("translator summarized phrase", "session", event.SessionID, "ratio", ratio)
+	}
+	return s.publish(event.SessionID, session, item, qol.Translation{Text: spanish, Prosody: item.prosody})
+}
+
+func keepPhraseEnding(source, spanish string) string {
+	if !endsClause(source) || endsClause(spanish) {
+		return spanish
+	}
+	mark := lastRune(strings.TrimRight(strings.TrimSpace(source), "\"')]"))
+	if mark == '?' && !strings.Contains(spanish, "¿") {
+		mark = '.'
+	}
+	return spanish + string(mark)
+}
+
 func (s *TranslatorStage) handleControl(_ context.Context, event qol.Event) error {
 	if event.Type != qol.TypeControl {
 		return errors.New("translator control requires a control event")
@@ -180,6 +274,9 @@ func (s *TranslatorStage) handleControl(_ context.Context, event qol.Event) erro
 	case qol.ControlGlossary:
 		_, err := s.request(event.SessionID, session, qol.TranslatorRequest{SessionID: event.SessionID, Kind: qol.TranslatorGlossary, Glossary: control.Glossary})
 		return err
+	case qol.ControlBrevity:
+		session.brevity = control.TargetRatio
+		return nil
 	default:
 		return fmt.Errorf("unsupported translator control %d", control.Kind)
 	}
@@ -190,7 +287,7 @@ func (s *TranslatorStage) condense(event qol.Event, session *translatorSession, 
 	var replaces []uint64
 	for _, sequence := range control.TargetSequences {
 		item := session.items[sequence]
-		if item == nil || session.condensed[sequence] {
+		if item == nil || item.brief || session.condensed[sequence] {
 			continue
 		}
 		if len(merged.turns) == 0 {
@@ -220,6 +317,7 @@ func (s *TranslatorStage) condense(event qol.Event, session *translatorSession, 
 		session.condensed[sequence] = true
 	}
 	merged.parents = append(merged.parents, event.ID)
+	merged.brief = true
 	slog.Info("translator condensed backlog", "session", event.SessionID, "replaces", replaces, "ratio", control.TargetRatio)
 	return s.publish(event.SessionID, session, merged, qol.Translation{Text: spanish, Prosody: merged.prosody, Replaces: replaces})
 }

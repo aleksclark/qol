@@ -93,6 +93,7 @@ const (
 	ControlCondense ControlKind = iota + 1
 	ControlSummarize
 	ControlGlossary
+	ControlBrevity
 )
 
 type GlossaryEntry struct {
@@ -160,6 +161,7 @@ type SynthesisRequest struct {
 	Language string
 	Prosody  *Prosody
 	Pace     float32
+	Open     bool
 }
 
 type SynthesisChunk struct {

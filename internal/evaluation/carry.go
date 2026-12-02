@@ -107,6 +107,8 @@ func CarryThrough(utterances []Utterance, classify Classifier) (Report, error) {
 
 func FromGraphEvents(translations, audio []qol.Event) ([]Utterance, error) {
 	byID := map[string]int{}
+	bySequence := map[uint64]int{}
+	var replacements [][]uint64
 	var utterances []Utterance
 	for _, event := range translations {
 		translation, err := wire.UnmarshalTranslation(event.Payload)
@@ -117,6 +119,8 @@ func FromGraphEvents(translations, audio []qol.Event) ([]Utterance, error) {
 			continue
 		}
 		byID[event.ID] = len(utterances)
+		bySequence[event.Seq] = len(utterances)
+		replacements = append(replacements, translation.Replaces)
 		utterances = append(utterances, Utterance{Span: event.Span, Text: translation.Text, Language: translation.TargetLanguage, Source: translation.Prosody, Start: -1})
 	}
 	ordered := append([]qol.Event(nil), audio...)
@@ -147,9 +151,27 @@ func FromGraphEvents(translations, audio []qol.Event) ([]Utterance, error) {
 		}
 		position += len(decoded.Data) / 2
 	}
+	superseded := map[int]bool{}
+	for index, replaces := range replacements {
+		if len(replaces) == 0 {
+			continue
+		}
+		if !spoken[index] {
+			superseded[index] = true
+			continue
+		}
+		for _, sequence := range replaces {
+			if replaced, ok := bySequence[sequence]; ok && !spoken[replaced] {
+				superseded[replaced] = true
+			}
+		}
+	}
 	merged := make([]Utterance, 0, len(utterances))
 	weights := make([]int, 0, len(utterances))
 	for index, utterance := range utterances {
+		if superseded[index] {
+			continue
+		}
 		if !spoken[index] && len(merged) > 0 {
 			owner := &merged[len(merged)-1]
 			if len(owner.Samples) > 0 && utterance.Span.Start >= owner.Span.Start && utterance.Span.End <= owner.Span.End {

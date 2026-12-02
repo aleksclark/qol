@@ -7,6 +7,7 @@ import tempfile
 import wave
 
 from qol_processor import (
+    MAX_SPEED,
     OUTPUT_SAMPLE_RATE,
     claim_stdout,
     clamp,
@@ -22,7 +23,7 @@ BASE_AMPLITUDE = 100
 
 
 def voice_arguments(prosody, pace: float = 1.0) -> list[str]:
-    rate = BASE_WORDS_PER_MINUTE * speaking_speed(prosody, 0.6, 1.8) * (pace or 1.0)
+    rate = BASE_WORDS_PER_MINUTE * min(speaking_speed(prosody, 0.6) * (pace or 1.0), MAX_SPEED)
     pitch = BASE_PITCH
     amplitude = BASE_AMPLITUDE * loudness_gain(prosody)
     if prosody is not None:

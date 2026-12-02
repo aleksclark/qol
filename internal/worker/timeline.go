@@ -8,7 +8,7 @@ import (
 
 const (
 	DefaultPlayoutDelay   = time.Second
-	DefaultMaxPace        = 1.4
+	DefaultMaxPace        = 1.3
 	DefaultCatchUpWindow  = 5 * time.Second
 	DefaultMinGap         = 0
 	silenceChunkMaxBytes  = 64 * 1024

@@ -89,6 +89,7 @@ func (s *UtteranceStage) Spec() qol.StageSpec {
 
 func (s *UtteranceStage) Run(ctx context.Context, bus qol.Bus) error {
 	defer s.process.Close()
+	s.process.Warm(ctx)
 	return runSubscription(ctx, bus, s.spec.Inputs[0].Channel, s.group, func(eventContext context.Context, event qol.Event) error {
 		return s.handle(ctx, eventContext, bus, event)
 	})

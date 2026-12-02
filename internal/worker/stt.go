@@ -40,6 +40,9 @@ func (s *STT) Spec() qol.StageSpec {
 
 func (s *STT) Run(ctx context.Context, bus qol.Bus) error {
 	s.processContext = ctx
+	if warm, ok := s.processor.(interface{ Warm(context.Context) }); ok {
+		warm.Warm(ctx)
+	}
 	return runSubscription(ctx, bus, s.spec.Inputs[0].Channel, s.group, func(eventContext context.Context, event qol.Event) error {
 		return s.handle(eventContext, bus, event)
 	})

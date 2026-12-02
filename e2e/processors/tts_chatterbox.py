@@ -12,6 +12,7 @@ from qol_processor import (
     clamp,
     loudness_gain,
     read_synthesis_requests,
+    to_pcm16,
     write_pcm,
 )
 
@@ -66,7 +67,7 @@ def main() -> None:
         )
         audio = output_wave.squeeze(0).detach().cpu().numpy().astype(np.float32) * loudness_gain(prosody)
         audio = resample_poly(audio, OUTPUT_SAMPLE_RATE // 50, model.sr // 50)
-        pcm = (np.clip(audio, -1.0, 1.0) * 32767.0).round().astype("<i2").tobytes()
+        pcm = to_pcm16(audio)
         write_pcm(output, pcm)
         print(
             f"chatterbox synthesized {len(pcm) / 2 / OUTPUT_SAMPLE_RATE:.2f}s in {time.monotonic() - started:.2f}s "

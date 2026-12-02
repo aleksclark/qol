@@ -41,6 +41,10 @@ func validRatio(ratio float32) bool {
 	return !math.IsNaN(float64(ratio)) && ratio > 0 && ratio < 1
 }
 
+func validBrevity(ratio float32) bool {
+	return !math.IsNaN(float64(ratio)) && ratio > 0 && ratio <= 1
+}
+
 func MarshalControl(value qol.Control) ([]byte, error) {
 	message := new(qolv1.ControlPayload)
 	switch value.Kind {
@@ -59,6 +63,11 @@ func MarshalControl(value qol.Control) ([]byte, error) {
 			return nil, err
 		}
 		message.Directive = &qolv1.ControlPayload_Glossary{Glossary: &qolv1.GlossaryDirective{Entries: glossaryToProto(value.Glossary)}}
+	case qol.ControlBrevity:
+		if !validBrevity(value.TargetRatio) {
+			return nil, errors.New("brevity needs a ratio within (0, 1]")
+		}
+		message.Directive = &qolv1.ControlPayload_Brevity{Brevity: &qolv1.BrevityDirective{TargetRatio: value.TargetRatio}}
 	default:
 		return nil, errors.New("unknown control directive")
 	}
@@ -78,6 +87,8 @@ func UnmarshalControl(payload []byte) (qol.Control, error) {
 		value = qol.Control{Kind: qol.ControlSummarize}
 	case *qolv1.ControlPayload_Glossary:
 		value = qol.Control{Kind: qol.ControlGlossary, Glossary: glossaryFromProto(directive.Glossary.GetEntries())}
+	case *qolv1.ControlPayload_Brevity:
+		value = qol.Control{Kind: qol.ControlBrevity, TargetRatio: directive.Brevity.GetTargetRatio()}
 	default:
 		return qol.Control{}, errors.New("control directive is required")
 	}
@@ -144,7 +155,10 @@ func WriteTranslatorRequest(writer io.Writer, value qol.TranslatorRequest) error
 		if strings.TrimSpace(value.Text) == "" && !value.Final {
 			return errors.New("translator turn needs text unless it is final")
 		}
-		message.Request = &qolv1.TranslatorRequest_Turn{Turn: &qolv1.TranslateTurn{TurnId: value.TurnID, Text: value.Text, Final: value.Final}}
+		if value.TargetRatio != 0 && !validBrevity(value.TargetRatio) {
+			return errors.New("translator turn ratio must be within (0, 1]")
+		}
+		message.Request = &qolv1.TranslatorRequest_Turn{Turn: &qolv1.TranslateTurn{TurnId: value.TurnID, Text: value.Text, Final: value.Final, TargetRatio: value.TargetRatio}}
 	case qol.TranslatorCondense:
 		if len(value.TurnIDs) == 0 || !validRatio(value.TargetRatio) {
 			return errors.New("condense needs turns and a ratio within (0, 1)")
@@ -173,7 +187,7 @@ func ReadTranslatorRequest(reader *bufio.Reader) (qol.TranslatorRequest, error) 
 	value := qol.TranslatorRequest{SessionID: message.SessionId}
 	switch request := message.Request.(type) {
 	case *qolv1.TranslatorRequest_Turn:
-		value.Kind, value.TurnID, value.Text, value.Final = qol.TranslatorTurn, request.Turn.GetTurnId(), request.Turn.GetText(), request.Turn.GetFinal()
+		value.Kind, value.TurnID, value.Text, value.Final, value.TargetRatio = qol.TranslatorTurn, request.Turn.GetTurnId(), request.Turn.GetText(), request.Turn.GetFinal(), request.Turn.GetTargetRatio()
 	case *qolv1.TranslatorRequest_Condense:
 		value.Kind, value.TurnIDs, value.TargetRatio = qol.TranslatorCondense, append([]uint64(nil), request.Condense.GetTurnIds()...), request.Condense.GetTargetRatio()
 	case *qolv1.TranslatorRequest_Summarize:

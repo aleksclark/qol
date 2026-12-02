@@ -83,12 +83,16 @@ func TestRejectsInvalidProsody(t *testing.T) {
 func TestProcessorFramesRoundTrip(t *testing.T) {
 	var buffer bytes.Buffer
 	utterance := qol.Utterance{Span: qol.Span{Start: 1_000_000_000, End: 2_500_000_000}, Text: "good morning"}
-	request := qol.SynthesisRequest{Text: "buenos días", Language: "es", Prosody: sampleProsody(), Pace: 1.2}
+	request := qol.SynthesisRequest{Text: "buenos días", Language: "es", Prosody: sampleProsody(), Pace: 1.2, Open: true}
+	flush := qol.SynthesisRequest{Language: "es"}
 	chunk := qol.SynthesisChunk{Audio: qol.Audio{Format: qol.PCMFormat{SampleRate: 22050, Channels: 1, Format: qol.SampleS16LE}, Data: []byte{1, 2, 3, 4}}, EndOfUtterance: true}
 	if err := wire.WriteUtterance(&buffer, utterance); err != nil {
 		t.Fatal(err)
 	}
 	if err := wire.WriteSynthesisRequest(&buffer, request); err != nil {
+		t.Fatal(err)
+	}
+	if err := wire.WriteSynthesisRequest(&buffer, flush); err != nil {
 		t.Fatal(err)
 	}
 	if err := wire.WriteSynthesisChunk(&buffer, chunk); err != nil {
@@ -103,6 +107,10 @@ func TestProcessorFramesRoundTrip(t *testing.T) {
 	if err != nil || !reflect.DeepEqual(gotRequest, request) {
 		t.Fatalf("unexpected request: %#v, %v", gotRequest, err)
 	}
+	gotFlush, err := wire.ReadSynthesisRequest(reader)
+	if err != nil || !reflect.DeepEqual(gotFlush, flush) {
+		t.Fatalf("an empty closed request must flush a stream: %#v, %v", gotFlush, err)
+	}
 	gotChunk, err := wire.ReadSynthesisChunk(reader)
 	if err != nil || !reflect.DeepEqual(gotChunk, chunk) {
 		t.Fatalf("unexpected chunk: %#v, %v", gotChunk, err)
@@ -116,6 +124,9 @@ func TestRejectsInvalidProcessorFrames(t *testing.T) {
 	}
 	if err := wire.WriteSynthesisRequest(&buffer, qol.SynthesisRequest{Text: "hola"}); err == nil {
 		t.Fatal("expected missing language to fail")
+	}
+	if err := wire.WriteSynthesisRequest(&buffer, qol.SynthesisRequest{Language: "es", Open: true}); err == nil {
+		t.Fatal("expected an open request without text to fail")
 	}
 	if err := wire.WriteSynthesisChunk(&buffer, qol.SynthesisChunk{}); err == nil {
 		t.Fatal("expected missing format to fail")
