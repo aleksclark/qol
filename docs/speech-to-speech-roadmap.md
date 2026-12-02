@@ -180,6 +180,32 @@ QOL_RUN_REAL_GRAPH_E2E=1 QOL_SHERPA_MODEL=$HOME/.cache/qol/models/sherpa-onnx-st
 
 `QOL_E2E_PLAYOUT_DELAY`, `QOL_E2E_MAX_PACE`, `QOL_STT_COMMIT_WORDS`, and `QOL_STT_MAX_UTTERANCE` override the latency settings.
 
+Round 6 stack: Kyutai STT, an API-served LLM translator, and CosyVoice3. See `docs/streaming-architecture.md`. Setup:
+
+```sh
+uv venv --python 3.12 ~/.cache/qol/kyutai-venv
+VIRTUAL_ENV=~/.cache/qol/kyutai-venv uv pip install moshi==0.2.13 'protobuf>=7.36.1,<8'
+git clone --recursive https://github.com/FunAudioLLM/CosyVoice ~/.cache/qol/src/CosyVoice
+uv venv --python 3.10 ~/.cache/qol/cosy-venv
+VIRTUAL_ENV=~/.cache/qol/cosy-venv uv pip install -r ~/.cache/qol/src/CosyVoice/requirements.txt
+VIRTUAL_ENV=~/.cache/qol/cosy-venv uv pip install 'protobuf>=7.36.1,<8' num2words==0.5.14
+huggingface-cli download FunAudioLLM/Fun-CosyVoice3-0.5B-2512 --local-dir ~/.cache/qol/src/CosyVoice/pretrained_models/Fun-CosyVoice3-0.5B
+```
+
+Run it in real time. Load the translator endpoint and key from your environment and never commit them:
+
+```sh
+QOL_RUN_REAL_GRAPH_E2E=1 QOL_E2E_REALTIME=1 QOL_E2E_WARMUP=15s QOL_E2E_SAMPLE=/path/to/english.mp3 QOL_E2E_SECONDS=180 \
+  QOL_E2E_STT_PYTHON=$HOME/.cache/qol/kyutai-venv/bin/python QOL_E2E_STT_PROCESSOR=stt_kyutai.py \
+  QOL_E2E_TRANSLATOR=llm QOL_TRANSLATE_LLM_API_BASE=https://gateway.ai.cloudflare.com/v1/<account>/<gateway>/compat \
+  QOL_TRANSLATE_LLM_API_KEY=$CF_AIG_TOKEN QOL_TRANSLATE_LLM_MODEL=workers-ai/@cf/meta/llama-3.3-70b-instruct-fp8-fast \
+  QOL_TRANSLATE_GLOSSARY='{"cult": "secta"}' QOL_E2E_ATTACH_REFERENCE=1 \
+  QOL_E2E_TTS_PYTHON=$HOME/.cache/qol/cosy-venv/bin/python QOL_E2E_TTS_PROCESSOR=tts_cosyvoice.py QOL_E2E_COMPLETE_PHRASES=1 \
+  go test -count=1 -v -timeout 30m -run TestRealEnglishToSpanishAudioGraph ./e2e/
+```
+
+`QOL_E2E_COMPLETE_PHRASES=1` translates whole phrases and summarizes them under lag (round 8). Use `QOL_E2E_TTS_STREAM=1` instead for streaming fragments (round 7), and `QOL_E2E_MIN_BREVITY=1` to turn summarization off. `QOL_E2E_DUMP_PCM=path` writes the Spanish track and a `.chunks` sidecar for click analysis.
+
 A TTS on the V100 fleet, scored locally against the same fixture:
 
 ```sh

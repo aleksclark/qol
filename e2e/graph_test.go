@@ -5,6 +5,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"encoding/json"
+	"fmt"
 	"io"
 	"log"
 	"os"
@@ -121,41 +123,83 @@ func TestRealEnglishToSpanishAudioGraph(t *testing.T) {
 	python := envOr("QOL_E2E_PYTHON", "/home/aleks/.cache/qol/proc-venv/bin/python")
 	ttsPython := envOr("QOL_E2E_TTS_PYTHON", python)
 	ttsProcessor := envOr("QOL_E2E_TTS_PROCESSOR", "tts_spanish.py")
+	sttPython := envOr("QOL_E2E_STT_PYTHON", python)
+	sttProcessor := envOr("QOL_E2E_STT_PROCESSOR", "stt_whisper.py")
 	emotionPython := os.Getenv("QOL_E2E_EMOTION_PYTHON")
 	outputDir := filepath.Join(root, "e2e-artifacts")
 	if err := os.MkdirAll(outputDir, 0o750); err != nil {
 		t.Fatal(err)
 	}
 	sample := clipSample(t, envOr("QOL_E2E_SAMPLE", filepath.Join(root, "sermon_sample.mp3")), envOr("QOL_E2E_SECONDS", "90"))
+	session := envOr("QOL_E2E_SESSION", "sermon-sample-e2e")
 	outputPath := filepath.Join(outputDir, "sermon_sample_spanish.ogg")
 	_ = os.Remove(outputPath)
-	for _, name := range []string{"sermon-sample-e2e-record-en.ogg", "sermon-sample-e2e-record-es.ogg"} {
+	for _, name := range []string{session + "-record-en.ogg", session + "-record-es.ogg"} {
 		_ = os.Remove(filepath.Join(outputDir, name))
 	}
 	processors := filepath.Join(root, "e2e/processors")
-	stages := []qol.Stage{
-		worker.NewCapture(),
-		worker.NewSTT(worker.NewCommandProcessor(python, filepath.Join(processors, "stt_whisper.py"))),
-		worker.NewProsody(media.NewDecoder("ffmpeg"), emotionStage(emotionPython, processors), prosody.DefaultReferenceRate, 30*time.Second).AttachReferenceAudio(os.Getenv("QOL_E2E_ATTACH_REFERENCE") == "1"),
-		translatorStage(t, python, processors),
-		worker.NewTTS(worker.NewCommandProcessor(ttsPython, filepath.Join(processors, ttsProcessor)), speechFromEnv(t)),
-		worker.NewRecord("record-en", qol.ChannelRecordENInput, qol.ChannelRecordENCompleted, worker.NewFFmpegOggOpusStore("ffmpeg", outputDir)),
-		worker.NewRecord("record-es", qol.ChannelTTSAudio, qol.ChannelRecordESCompleted, worker.NewFFmpegS16LEOggOpusStore("ffmpeg", outputDir, worker.SynthesisSampleRate, 1)),
+	local := localStages(os.Getenv("QOL_E2E_LOCAL_STAGES"))
+	var stages []qol.Stage
+	add := func(name string, build func() qol.Stage) {
+		if local(name) {
+			stages = append(stages, build())
+		}
 	}
-	if os.Getenv("QOL_E2E_TRANSLATOR") == "llm" {
-		stages = append(stages, worker.NewConductor(worker.DefaultConductorOptions()))
+	add("capture", func() qol.Stage { return worker.NewCapture() })
+	add("stt", func() qol.Stage {
+		return worker.NewSTT(worker.NewCommandProcessor(sttPython, filepath.Join(processors, sttProcessor)))
+	})
+	add("prosody", func() qol.Stage {
+		return worker.NewProsody(media.NewDecoder("ffmpeg"), emotionStage(emotionPython, processors), prosody.DefaultReferenceRate, 30*time.Second).AttachReferenceAudio(os.Getenv("QOL_E2E_ATTACH_REFERENCE") == "1")
+	})
+	add("translate", func() qol.Stage { return translatorStage(t, python, processors) })
+	add("tts", func() qol.Stage {
+		return worker.NewTTS(worker.NewCommandProcessor(ttsPython, filepath.Join(processors, ttsProcessor)), speechFromEnv(t))
+	})
+	add("record-en", func() qol.Stage {
+		return worker.NewRecord("record-en", qol.ChannelRecordENInput, qol.ChannelRecordENCompleted, worker.NewFFmpegOggOpusStore("ffmpeg", outputDir))
+	})
+	add("record-es", func() qol.Stage {
+		return worker.NewRecord("record-es", qol.ChannelTTSAudio, qol.ChannelRecordESCompleted, worker.NewFFmpegS16LEOggOpusStore("ffmpeg", outputDir, worker.SynthesisSampleRate, 1))
+	})
+	if os.Getenv("QOL_E2E_TRANSLATOR") == "llm" && local("conductor") {
+		conductor := worker.DefaultConductorOptions()
+		if value := os.Getenv("QOL_E2E_MIN_BREVITY"); value != "" {
+			ratio, err := strconv.ParseFloat(value, 32)
+			if err != nil {
+				t.Fatal(err)
+			}
+			conductor.MinBrevity = float32(ratio)
+		}
+		if value := os.Getenv("QOL_E2E_SUMMARIZE_TURNS"); value != "" {
+			turns, err := strconv.ParseUint(value, 10, 32)
+			if err != nil {
+				t.Fatal(err)
+			}
+			conductor.SummarizeTurns = uint32(turns)
+		}
+		stages = append(stages, worker.NewConductor(conductor))
 	}
-	bus := newMemoryBus()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	bus := graphBusFromEnv(t, ctx, session)
 	inputs := 0
 	for _, stage := range stages {
 		inputs += len(stage.Spec().Inputs)
 		go func(stage qol.Stage) { _ = stage.Run(ctx, bus) }(stage)
 	}
-	waitForSubscriptions(t, bus, inputs)
+	if memory, ok := bus.(*memoryBus); ok {
+		waitForSubscriptions(t, memory, inputs)
+	}
+	if value := os.Getenv("QOL_E2E_WARMUP"); value != "" {
+		warmup, err := time.ParseDuration(value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(warmup)
+	}
 	started := time.Now()
-	publishSample(t, ctx, bus, sample)
+	publishSample(t, ctx, bus, sample, session)
 	waitForEvents(t, bus, qol.ChannelRecordESCompleted, 1, 10*time.Minute)
 	elapsed := time.Since(started)
 
@@ -186,10 +230,57 @@ func TestRealEnglishToSpanishAudioGraph(t *testing.T) {
 		t.Fatalf("only %d of %d utterances carried prosody", report.Annotated, report.Utterances)
 	}
 	t.Logf("wall=%s %s", elapsed.Round(time.Millisecond), report.Summary())
-	continuity := evaluation.Discontinuities(spanishTrack(t, bus), worker.SynthesisSampleRate)
+	var endLags []time.Duration
+	for _, utterance := range utterances {
+		if len(utterance.Samples) > 0 && utterance.SampleRate > 0 {
+			end := utterance.Start + time.Duration(len(utterance.Samples))*time.Second/time.Duration(utterance.SampleRate)
+			endLags = append(endLags, end-time.Duration(utterance.Span.End))
+		}
+	}
+	if len(endLags) > 0 {
+		slices.Sort(endLags)
+		t.Logf("end lag (Spanish phrase end after its source ended): median %s, p90 %s", endLags[len(endLags)/2].Round(time.Millisecond), endLags[len(endLags)*9/10].Round(time.Millisecond))
+	}
+	track := spanishTrack(t, bus)
+	continuity := evaluation.Discontinuities(track, worker.SynthesisSampleRate)
+	if dump := os.Getenv("QOL_E2E_DUMP_PCM"); dump != "" {
+		raw := make([]byte, len(track)*2)
+		for index, sample := range track {
+			binary.LittleEndian.PutUint16(raw[index*2:], uint16(sample))
+		}
+		if err := os.WriteFile(dump, raw, 0o640); err != nil {
+			t.Fatal(err)
+		}
+		var layout strings.Builder
+		for _, chunk := range playbackChunks(t, bus, started) {
+			silent := !slices.ContainsFunc(chunk.Samples, func(sample int16) bool { return sample != 0 })
+			fmt.Fprintf(&layout, "%d %t\n", len(chunk.Samples), silent)
+		}
+		if err := os.WriteFile(dump+".chunks", []byte(layout.String()), 0o640); err != nil {
+			t.Fatal(err)
+		}
+		t.Logf("Spanish PCM (22050 Hz S16LE): %s", dump)
+	}
 	joins := evaluation.PhraseJoins(utterances, 80*time.Millisecond)
 	t.Logf("phrasing: %d spoken phrases, %d ending mid-clause", joins.Count+1, evaluation.OpenEndings(utterances))
 	t.Logf("continuity: %d phrase joins, %d under 80 ms, shortest %s; %d onsets from digital silence (%.1f/min)", joins.Count, joins.Tight, joins.MinimumGap.Round(time.Millisecond), continuity.AbruptOnsets, continuity.OnsetsPerMin)
+	if os.Getenv("QOL_E2E_REALTIME") == "1" {
+		playback := evaluation.SimulatePlayback(playbackChunks(t, bus, started), worker.SynthesisSampleRate)
+		t.Logf("playback: %d mid-speech stalls (%s), pauses lengthened by %s, drift %s", playback.Stalls, playback.StallTime.Round(time.Millisecond), playback.PausesAdded.Round(time.Millisecond), playback.Drift.Round(time.Millisecond))
+		var ready []time.Duration
+		for _, event := range bus.channel(qol.ChannelTranslationText) {
+			if translation, err := wire.UnmarshalTranslation(event.Payload); err == nil && !translation.Final {
+				ready = append(ready, event.ProducedAt.Sub(started)-time.Duration(event.Span.End))
+			}
+		}
+		if english, spanish := bus.channel(qol.ChannelASRText), bus.channel(qol.ChannelTranslationText); len(english) > 0 && len(spanish) > 0 {
+			t.Logf("startup: first English text %s after the stream started (source end %s), first Spanish %s", english[0].ProducedAt.Sub(started).Round(time.Millisecond), time.Duration(english[0].Span.End).Round(time.Millisecond), spanish[0].ProducedAt.Sub(started).Round(time.Millisecond))
+		}
+		if len(ready) > 0 {
+			slices.Sort(ready)
+			t.Logf("translation ready after its source ended: median %s, p90 %s", ready[len(ready)/2].Round(time.Millisecond), ready[len(ready)*9/10].Round(time.Millisecond))
+		}
+	}
 	condensed := 0
 	for _, translation := range spanishTranslations(t, bus) {
 		if len(translation.Replaces) > 0 {
@@ -205,6 +296,9 @@ func TestRealEnglishToSpanishAudioGraph(t *testing.T) {
 		if continuity.OnsetsPerMin > limit {
 			t.Fatalf("%.1f hard onsets per minute exceeds %.1f", continuity.OnsetsPerMin, limit)
 		}
+	}
+	if dump := os.Getenv("QOL_E2E_DUMP_PAIRS"); dump != "" {
+		writeTranslationPairs(t, dump, bus, started)
 	}
 	if dump := os.Getenv("QOL_E2E_DUMP_SYNTHESIS"); dump != "" {
 		writeSynthesisFixture(t, dump, utterances)
@@ -248,6 +342,13 @@ func TestRealEnglishToSpanishAudioGraph(t *testing.T) {
 	}
 	t.Logf("English transcript: %s", english)
 	t.Logf("Spanish transcript: %s", spanish)
+	var spoken []string
+	for _, utterance := range utterances {
+		if len(utterance.Samples) > 0 {
+			spoken = append(spoken, strings.TrimSpace(utterance.Text))
+		}
+	}
+	t.Logf("Spanish spoken: %s", strings.Join(spoken, " "))
 	t.Logf("Spanish Ogg/Opus: %s", outputPath)
 }
 
@@ -280,6 +381,50 @@ func emotionClassifier(t *testing.T, python, script string) evaluation.Classifie
 	}
 }
 
+func writeTranslationPairs(t *testing.T, path string, bus graphBus, started time.Time) {
+	t.Helper()
+	spoken := map[string]bool{}
+	for _, event := range bus.channel(qol.ChannelTTSAudio) {
+		for _, parent := range event.Parents {
+			spoken[parent] = true
+		}
+	}
+	type pair struct {
+		Source   string   `json:"source"`
+		Target   string   `json:"target"`
+		Seconds  float64  `json:"seconds"`
+		Spoken   bool     `json:"spoken"`
+		Replaces []uint64 `json:"replaces,omitempty"`
+		Start    float64  `json:"start"`
+	}
+	english := bus.channel(qol.ChannelASRText)
+	var pairs []pair
+	for _, event := range bus.channel(qol.ChannelTranslationText) {
+		translation, err := wire.UnmarshalTranslation(event.Payload)
+		if err != nil || translation.Final {
+			continue
+		}
+		var source []string
+		for _, fragment := range english {
+			if fragment.Span.Start >= event.Span.Start && fragment.Span.End <= event.Span.End {
+				if text, err := wire.UnmarshalText(fragment.Payload); err == nil && strings.TrimSpace(text.Text) != "" {
+					source = append(source, strings.TrimSpace(text.Text))
+				}
+			}
+		}
+		ready := event.ProducedAt.Sub(started) - time.Duration(event.Span.End)
+		pairs = append(pairs, pair{Source: strings.Join(source, " "), Target: translation.Text, Seconds: ready.Seconds(), Spoken: spoken[event.ID], Replaces: translation.Replaces, Start: time.Duration(event.Span.Start).Seconds()})
+	}
+	payload, err := json.MarshalIndent(map[string]any{"model": os.Getenv("QOL_E2E_TRANSLATOR_LABEL"), "pairs": pairs}, "", " ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, payload, 0o640); err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("translation pairs: %s (%d)", path, len(pairs))
+}
+
 func writeSynthesisFixture(t *testing.T, path string, utterances []evaluation.Utterance) {
 	t.Helper()
 	var buffer bytes.Buffer
@@ -297,7 +442,11 @@ func writeSynthesisFixture(t *testing.T, path string, utterances []evaluation.Ut
 func translatorStage(t *testing.T, python, processors string) qol.Stage {
 	t.Helper()
 	if os.Getenv("QOL_E2E_TRANSLATOR") == "llm" {
-		return worker.NewStreamingTranslate(worker.NewCommandProcessor(envOr("QOL_E2E_TRANSLATE_PYTHON", python), filepath.Join(processors, "translate_llm.py")))
+		translator := worker.NewStreamingTranslate(worker.NewCommandProcessor(envOr("QOL_E2E_TRANSLATE_PYTHON", python), filepath.Join(processors, "translate_llm.py")))
+		if os.Getenv("QOL_E2E_COMPLETE_PHRASES") == "1" {
+			translator.CompletePhrases(worker.DefaultPhraseWait)
+		}
+		return translator
 	}
 	return worker.NewTranslate(worker.NewCommandProcessor(python, filepath.Join(processors, "translate_en_es.py")))
 }
@@ -313,6 +462,9 @@ func speechFromEnv(t *testing.T) worker.SpeechOptions {
 		}
 		options.ClauseHold = hold
 	}
+	if os.Getenv("QOL_E2E_TTS_STREAM") == "1" {
+		options.StreamText = true
+	}
 	if os.Getenv("QOL_E2E_COALESCE") == "0" {
 		options.Coalesce = false
 		options.TrimSilence = false
@@ -322,7 +474,25 @@ func speechFromEnv(t *testing.T) worker.SpeechOptions {
 	return options
 }
 
-func spanishTrack(t *testing.T, bus *memoryBus) []int16 {
+func playbackChunks(t *testing.T, bus graphBus, started time.Time) []evaluation.PlaybackChunk {
+	t.Helper()
+	events := bus.channel(qol.ChannelTTSAudio)
+	slices.SortFunc(events, func(left, right qol.Event) int { return int(left.Seq) - int(right.Seq) })
+	var chunks []evaluation.PlaybackChunk
+	for _, event := range events {
+		if event.Type != qol.TypeAudioPCM {
+			continue
+		}
+		audio, err := wire.UnmarshalAudio(event.Payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		chunks = append(chunks, evaluation.PlaybackChunk{Arrival: event.ProducedAt.Sub(started), Samples: evaluation.Samples(audio.Data)})
+	}
+	return chunks
+}
+
+func spanishTrack(t *testing.T, bus graphBus) []int16 {
 	t.Helper()
 	events := bus.channel(qol.ChannelTTSAudio)
 	slices.SortFunc(events, func(left, right qol.Event) int { return int(left.Seq) - int(right.Seq) })
@@ -337,7 +507,7 @@ func spanishTrack(t *testing.T, bus *memoryBus) []int16 {
 	return samples
 }
 
-func spanishTranslations(t *testing.T, bus *memoryBus) []qol.Translation {
+func spanishTranslations(t *testing.T, bus graphBus) []qol.Translation {
 	t.Helper()
 	var result []qol.Translation
 	for _, event := range bus.channel(qol.ChannelTranslationText) {
@@ -404,7 +574,7 @@ func clipSample(t *testing.T, source, seconds string) string {
 	return clipped
 }
 
-func waitForEvents(t *testing.T, bus *memoryBus, channel string, count int, timeout time.Duration) {
+func waitForEvents(t *testing.T, bus graphBus, channel string, count int, timeout time.Duration) {
 	t.Helper()
 	deadline := time.Now().Add(timeout)
 	for len(bus.channel(channel)) < count {
@@ -435,7 +605,7 @@ func waitForSubscriptions(t *testing.T, bus *memoryBus, count int) {
 	}
 }
 
-func publishSample(t *testing.T, ctx context.Context, bus qol.Publisher, path string) {
+func publishSample(t *testing.T, ctx context.Context, bus qol.Publisher, path, session string) {
 	t.Helper()
 	file, err := os.Open(path)
 	if err != nil {
@@ -468,7 +638,7 @@ func publishSample(t *testing.T, ctx context.Context, bus qol.Publisher, path st
 		if err != nil {
 			t.Fatal(err)
 		}
-		event := qol.Event{ID: string(rune(sequence + 1)), SessionID: "sermon-sample-e2e", Channel: qol.ChannelCaptureInput, Type: qol.TypeAudioStream, Seq: sequence, ProducedAt: time.Now(), Encoding: qol.EncodingProtobuf, Payload: payload}
+		event := qol.Event{ID: string(rune(sequence + 1)), SessionID: session, Channel: qol.ChannelCaptureInput, Type: qol.TypeAudioStream, Seq: sequence, ProducedAt: time.Now(), Encoding: qol.EncodingProtobuf, Payload: payload}
 		if err := bus.Publish(ctx, event); err != nil {
 			t.Fatal(err)
 		}
@@ -482,11 +652,9 @@ func publishSample(t *testing.T, ctx context.Context, bus qol.Publisher, path st
 	}
 }
 
-func textFrom(t *testing.T, bus *memoryBus, channel string) string {
+func textFrom(t *testing.T, bus graphBus, channel string) string {
 	t.Helper()
-	bus.mu.Lock()
-	events := append([]qol.Event(nil), bus.events[channel]...)
-	bus.mu.Unlock()
+	events := bus.channel(channel)
 	var result strings.Builder
 	for _, event := range events {
 		text, err := wire.UnmarshalText(event.Payload)
@@ -501,11 +669,9 @@ func textFrom(t *testing.T, bus *memoryBus, channel string) string {
 	return result.String()
 }
 
-func translationFrom(t *testing.T, bus *memoryBus) string {
+func translationFrom(t *testing.T, bus graphBus) string {
 	t.Helper()
-	bus.mu.Lock()
-	events := append([]qol.Event(nil), bus.events[qol.ChannelTranslationText]...)
-	bus.mu.Unlock()
+	events := bus.channel(qol.ChannelTranslationText)
 	var result strings.Builder
 	for _, event := range events {
 		translation, err := wire.UnmarshalTranslation(event.Payload)

@@ -44,6 +44,14 @@ func (p *persistentProcess) exchange(ctx context.Context, request func(io.Writer
 	return nil
 }
 
+func (p *persistentProcess) Warm(ctx context.Context) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.input == nil {
+		_ = p.startLocked(ctx)
+	}
+}
+
 func (p *persistentProcess) startLocked(ctx context.Context) error {
 	processContext, cancel := context.WithCancel(ctx)
 	input, output, wait, err := p.starter.Start(processContext)

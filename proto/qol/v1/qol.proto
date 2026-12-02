@@ -95,6 +95,7 @@ message ControlPayload {
     CondenseDirective condense = 1;
     SummarizeDirective summarize = 2;
     GlossaryDirective glossary = 3;
+    BrevityDirective brevity = 4;
   }
 }
 
@@ -104,6 +105,10 @@ message CondenseDirective {
 }
 
 message SummarizeDirective {}
+
+message BrevityDirective {
+  float target_ratio = 1;
+}
 
 message GlossaryDirective {
   repeated GlossaryEntry entries = 1;

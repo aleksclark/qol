@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"sync"
 
 	qol "github.com/aleksclark/qol"
@@ -14,10 +15,11 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-const subjectPrefix = "qol."
+const DefaultPrefix = "qol."
 
 type Bus struct {
 	conn   *nats.Conn
+	prefix string
 	mu     sync.Mutex
 	counts map[string]uint64
 }
@@ -36,14 +38,21 @@ type subscription struct {
 }
 
 func New(connection *nats.Conn) (*Bus, error) {
+	return NewWithPrefix(connection, DefaultPrefix)
+}
+
+func NewWithPrefix(connection *nats.Conn, prefix string) (*Bus, error) {
 	if connection == nil {
 		return nil, errors.New("NATS connection is required")
 	}
-	return &Bus{conn: connection, counts: make(map[string]uint64)}, nil
+	if !strings.HasSuffix(prefix, ".") || strings.ContainsAny(prefix, " *>") || strings.HasPrefix(prefix, ".") {
+		return nil, fmt.Errorf("NATS subject prefix %q must be dot-terminated tokens without wildcards", prefix)
+	}
+	return &Bus{conn: connection, prefix: prefix, counts: make(map[string]uint64)}, nil
 }
 
 func (b *Bus) WatchActivity() error {
-	_, err := b.conn.Subscribe(subjectPrefix+"graph.>", func(message *nats.Msg) {
+	_, err := b.conn.Subscribe(b.prefix+"graph.>", func(message *nats.Msg) {
 		b.mu.Lock()
 		b.counts[message.Subject]++
 		b.mu.Unlock()
@@ -76,7 +85,7 @@ func (b *Bus) Publish(ctx context.Context, event qol.Event) error {
 	if err != nil {
 		return fmt.Errorf("marshal event: %w", err)
 	}
-	return b.conn.Publish(subject(event.Channel), payload)
+	return b.conn.Publish(b.subject(event.Channel), payload)
 }
 
 func (b *Bus) Subscribe(ctx context.Context, channel string, opts qol.SubscribeOptions, handler qol.Handler) (qol.Subscription, error) {
@@ -96,9 +105,9 @@ func (b *Bus) Subscribe(ctx context.Context, channel string, opts qol.SubscribeO
 	}
 	var err error
 	if opts.Group == "" {
-		result.nats, err = b.conn.Subscribe(subject(channel), callback)
+		result.nats, err = b.conn.Subscribe(b.subject(channel), callback)
 	} else {
-		result.nats, err = b.conn.QueueSubscribe(subject(channel), opts.Group, callback)
+		result.nats, err = b.conn.QueueSubscribe(b.subject(channel), opts.Group, callback)
 	}
 	if err != nil {
 		return nil, err
@@ -140,8 +149,8 @@ func (s *subscription) setError(err error) {
 	}
 }
 
-func subject(channel string) string {
-	return subjectPrefix + channel
+func (b *Bus) subject(channel string) string {
+	return b.prefix + channel
 }
 
 func decode(payload []byte) (qol.Event, error) {

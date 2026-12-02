@@ -5,12 +5,14 @@ import sys
 import time
 
 from qol_processor import (
+    MAX_SPEED,
     OUTPUT_SAMPLE_RATE,
     claim_stdout,
     clamp,
     loudness_gain,
     read_synthesis_requests,
     speaking_speed,
+    to_pcm16,
     write_pcm,
 )
 
@@ -69,7 +71,7 @@ def main() -> None:
         if request.language != "es":
             raise RuntimeError(f"Kokoro processor is configured for Spanish, got {request.language!r}")
         prosody = request.prosody if request.HasField("prosody") else None
-        speed = clamp(speaking_speed(prosody) * (request.pace or 1.0), 0.7, 1.8)
+        speed = clamp(speaking_speed(prosody) * (request.pace or 1.0), 0.7, MAX_SPEED)
         gain = loudness_gain(prosody)
         pitch.configure(prosody)
         started = time.monotonic()
@@ -77,7 +79,7 @@ def main() -> None:
         if not segments:
             raise RuntimeError("Kokoro produced no audio")
         audio = resample_poly(np.concatenate(segments) * gain, OUTPUT_SAMPLE_RATE // 150, KOKORO_SAMPLE_RATE // 150)
-        pcm = (np.clip(audio, -1.0, 1.0) * 32767.0).round().astype("<i2").tobytes()
+        pcm = to_pcm16(audio)
         produced = len(pcm)
         write_pcm(output, pcm, end=True)
         print(
