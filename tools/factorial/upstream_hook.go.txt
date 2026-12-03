@@ -1,0 +1,43 @@
+// Inserted into the staged graph test by upstream.py prepare (Linux only).
+func factorialStart(t *testing.T) {
+	t.Helper()
+	path := os.Getenv("FACTORIAL_START")
+	var ts unix.Timespec
+	if err := unix.ClockGettime(unix.CLOCK_MONOTONIC, &ts); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path+".tmp", []byte(strconv.FormatInt(ts.Nano(), 10)+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(path+".tmp", path); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// No synthetic audio or TTS stage in contention runs. Drain Qwen's final
+// translation, not just the source MP3 or the recognizer's final fragment.
+func factorialDrain(t *testing.T, bus graphBus) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Minute)
+	spoken := false
+	seen := 0
+	for time.Now().Before(deadline) {
+		events := bus.channel(qol.ChannelTranslationText)
+		for _, event := range events[seen:] {
+			translation, err := wire.UnmarshalTranslation(event.Payload)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if translation.Final {
+				if !spoken {
+					t.Fatal("contention graph produced no translation")
+				}
+				return
+			}
+			spoken = spoken || strings.TrimSpace(translation.Text) != ""
+		}
+		seen = len(events)
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatal("contention graph did not finish translation")
+}
