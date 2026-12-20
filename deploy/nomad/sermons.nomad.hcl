@@ -33,16 +33,16 @@ job "qol-ecc-sermons" {
           echo "$SERMON_BUNDLE_SHA  src.tgz" | sha256sum -c -
           mkdir src && tar -xzf src.tgz -C src && cd src
           df -PT /data /ecc
-          test "$(stat -f -c %T /data)" = fuse
-          test "$(stat -f -c %T /ecc)" = fuse
+          test "$(df -PT /data | awk 'END {print $2}')" = fuse
+          test "$(df -PT /ecc | awk 'END {print $2}')" = fuse
           test -r /ecc
           test -w /data
           # Fixed pre-provisioned quota volume for model downloads / installer cache.
           bash sermons/bootstrap.sh
-          flags=()
-          if test "$KEEP_ORIGINAL" = true; then flags+=(--keep-original); fi
+          set --
+          if test "$KEEP_ORIGINAL" = true; then set -- --keep-original; fi
           out=/data/$SERMON_BUNDLE_SHA/$KEEP_ORIGINAL
-          /opt/distill/bin/python sermons/pipeline.py --root /ecc --manifest reviewed.tsv --out "$out" "$${flags[@]}"
+          /opt/distill/bin/python sermons/pipeline.py --root /ecc --manifest reviewed.tsv --out "$out" "$@"
           exec /opt/distill/bin/python sermons/verify.py "$out/corpus.db" reviewed.tsv --root /ecc
         SH
         ]
