@@ -65,11 +65,12 @@ def catalog(root, manifest):
                     f"sermon crosses partitions or speaker leaks into holdout: {p}"
                 )
             result.append(row)
-    if names != paths or {r["partition"] for r in result} != {
-        "train0",
-        "train1",
-        "holdout",
-    }:
+    expected = {"train0", "train1", "holdout"}
+    if result and any(r["speaker"] == "untracked" for r in result):
+        if len(result) != len(names) or not all(r["speaker"] == "untracked" for r in result):
+            raise ValueError("training-only manifests must include every recording with speaker untracked")
+        expected = {"train0", "train1"}
+    if names != paths or {r["partition"] for r in result} != expected:
         raise ValueError(
             "inventory must cover corpus and both training shards plus holdout"
         )
