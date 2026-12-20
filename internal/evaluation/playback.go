@@ -14,36 +14,59 @@ type Playback struct {
 	Drift       time.Duration
 }
 
-func SimulatePlayback(chunks []PlaybackChunk, rate int) Playback {
-	var result Playback
-	if rate <= 0 {
-		return result
-	}
-	var position, playhead time.Duration
-	speaking := false
-	for _, chunk := range chunks {
-		length := time.Duration(len(chunk.Samples)) * time.Second / time.Duration(rate)
-		if silent(chunk.Samples) {
-			position += length
-			speaking = false
-			continue
-		}
-		ready := max(position, playhead)
+// PlaybackClock is the incremental form of SimulatePlayback. Its zero value
+// starts at the source epoch. Silent events advance media, not the listener.
+type PlaybackClock struct {
+	totals             Playback
+	position, playhead time.Duration
+	speaking           bool
+}
+
+// PlaybackStep describes one chunk. Start is meaningful only for non-silent PCM.
+type PlaybackStep struct {
+	Position, Start, Stall, AddedPause time.Duration
+	Silent                             bool
+}
+
+// Advance places one chunk at a positive sample rate on the simulated clock.
+func (c *PlaybackClock) Advance(chunk PlaybackChunk, rate int) PlaybackStep {
+	step := PlaybackStep{Position: c.position, Silent: silent(chunk.Samples)}
+	length := time.Duration(len(chunk.Samples)) * time.Second / time.Duration(rate)
+	if !step.Silent {
+		ready := max(c.position, c.playhead)
 		if late := chunk.Arrival - ready; late > 0 {
-			if speaking && playhead >= position {
-				result.Stalls++
-				result.StallTime += late
+			if c.speaking && c.playhead >= c.position {
+				step.Stall = late
+				c.totals.Stalls++
+				c.totals.StallTime += late
 			} else {
-				result.PausesAdded += late
+				step.AddedPause = late
+				c.totals.PausesAdded += late
 			}
 			ready = chunk.Arrival
 		}
-		playhead = ready + length
-		position += length
-		speaking = true
+		step.Start, c.playhead = ready, ready+length
 	}
-	result.Drift = max(0, playhead-position)
-	return result
+	c.position += length
+	c.speaking = !step.Silent
+	c.totals.Drift = max(0, c.playhead-c.position)
+	return step
+}
+
+// End is the rendered duration, including any remaining planned silence.
+func (c *PlaybackClock) End() time.Duration { return max(c.playhead, c.position) }
+
+// Totals returns the playback statistics through the latest chunk.
+func (c *PlaybackClock) Totals() Playback { return c.totals }
+
+func SimulatePlayback(chunks []PlaybackChunk, rate int) Playback {
+	var clock PlaybackClock
+	if rate > 0 {
+		for _, chunk := range chunks {
+			clock.Advance(chunk, rate)
+		}
+	}
+	return clock.Totals()
 }
 
 func silent(samples []int16) bool {

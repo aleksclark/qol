@@ -1,6 +1,7 @@
 package worker
 
 import (
+	"iter"
 	"time"
 
 	qol "github.com/aleksclark/qol"
@@ -50,16 +51,18 @@ func (t Timeline) plan(cursor qol.MediaTime, span qol.Span) playoutSlot {
 	return slot
 }
 
-func silencePCM(duration time.Duration, sampleRate int) [][]byte {
-	samples := int64(duration) * int64(sampleRate) / int64(time.Second)
-	remaining := samples * synthesisBytesPerTick
-	var chunks [][]byte
-	for remaining > 0 {
-		size := min(remaining, silenceChunkMaxBytes)
-		chunks = append(chunks, make([]byte, size))
-		remaining -= size
+// PlannedSpeechSilence yields the stage's media-position advances for one slot.
+func PlannedSpeechSilence(duration time.Duration) iter.Seq[[]byte] {
+	return func(yield func([]byte) bool) {
+		samples := duration/time.Second*SynthesisSampleRate + duration%time.Second*SynthesisSampleRate/time.Second
+		for remaining := int64(samples) * synthesisBytesPerTick; remaining > 0; {
+			size := min(remaining, silenceChunkMaxBytes)
+			if !yield(make([]byte, size)) {
+				return
+			}
+			remaining -= size
+		}
 	}
-	return chunks
 }
 
 func pcmDuration(bytes int, sampleRate int) time.Duration {

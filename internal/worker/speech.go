@@ -465,7 +465,7 @@ func (s *SpeechStage) synthesize(session *speechSession, item *speechUnit) error
 		open = false
 	}
 	s.mu.Unlock()
-	for _, silence := range silencePCM(slot.silence, SynthesisSampleRate) {
+	for silence := range PlannedSpeechSilence(slot.silence) {
 		if err := s.emit(session, item.event, qol.TypeAudioPCM, silence); err != nil {
 			return err
 		}
@@ -473,37 +473,7 @@ func (s *SpeechStage) synthesize(session *speechSession, item *speechUnit) error
 	started := time.Now()
 	var firstAudio time.Duration
 	produced := 0
-	var held []byte
-	fadeSamples := int(int64(s.options.Fade) * SynthesisSampleRate / int64(time.Second))
-	margin := int(int64(trimMargin) * SynthesisSampleRate / int64(time.Second))
-	flush := func(data []byte, last bool) error {
-		if leading {
-			switch {
-			case audible(data):
-				if s.options.TrimSilence {
-					data = trimLeading(data, margin)
-				}
-				fadeIn(data, fadeSamples)
-				leading = false
-			case s.options.TrimSilence:
-				return nil
-			}
-		}
-		if last && !open {
-			if s.options.TrimSilence {
-				data = trimTrailing(data, margin)
-			}
-			fadeOut(data, fadeSamples)
-		}
-		if len(data) == 0 {
-			return nil
-		}
-		if firstAudio == 0 {
-			firstAudio = time.Since(started)
-		}
-		produced += len(data)
-		return s.emit(session, item.event, qol.TypeAudioPCM, data)
-	}
+	conditioner := NewSpeechConditioner(s.options, leading, open)
 	err := s.process.exchange(s.processContext, func(writer io.Writer) error {
 		text := singleLine(item.text)
 		if s.options.Coalesce && !s.options.StreamText && !endsClause(text) {
@@ -519,19 +489,17 @@ func (s *SpeechStage) synthesize(session *speechSession, item *speechUnit) error
 			if chunk.Audio.Format != speechFormat {
 				return fmt.Errorf("synthesizer must emit %d Hz mono S16LE, got %+v", SynthesisSampleRate, chunk.Audio.Format)
 			}
-			if len(chunk.Audio.Data) > 0 {
-				held = append(held, chunk.Audio.Data...)
-				if ready := len(held) - holdBytes; !chunk.EndOfUtterance && audible(chunk.Audio.Data) && ready > 0 {
-					if err := flush(append([]byte(nil), held[:ready]...), false); err != nil {
-						return err
-					}
-					held = append([]byte(nil), held[ready:]...)
+			data := conditioner.Push(chunk.Audio.Data, chunk.EndOfUtterance)
+			if len(data) > 0 {
+				if firstAudio == 0 {
+					firstAudio = time.Since(started)
+				}
+				produced += len(data)
+				if err := s.emit(session, item.event, qol.TypeAudioPCM, data); err != nil {
+					return err
 				}
 			}
 			if chunk.EndOfUtterance {
-				if held != nil {
-					return flush(held, true)
-				}
 				return nil
 			}
 		}
@@ -552,7 +520,7 @@ func (s *SpeechStage) synthesize(session *speechSession, item *speechUnit) error
 	} else {
 		session.streamAudio = pcmDuration(produced, SynthesisSampleRate)
 	}
-	session.streamOpen, session.streamQuiet = open, leading
+	session.streamOpen, session.streamQuiet = open, conditioner.Leading()
 	if open {
 		session.streamEvent, session.gap = item.event, 0
 	} else {
